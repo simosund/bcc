@@ -298,16 +298,12 @@ static int get_current_rcv_wnd_end(struct tcp_sock *tp, u32 rcv_nxt, u32 *seq)
 	int err;
 
 	err = bpf_core_read(&rcv_wup, sizeof(rcv_wup), &tp->rcv_wup);
-	if (err) {
-		bpf_printk("failed to read tcp_sock->rcv_wup, err=%d", err);
+	if (err)
 		return err;
-	}
 
 	err = bpf_core_read(&rcv_wnd, sizeof(rcv_wnd), &tp->rcv_wnd);
-	if (err) {
-		bpf_printk("failed to read tcp_sock->rcv_wnd, err=%d", err);
+	if (err)
 		return err;
-	}
 
 	window = rcv_wup + rcv_wnd;
 	if (u32_lt(window, rcv_nxt))
@@ -324,10 +320,8 @@ static int current_max_possible_ooo_seq(struct tcp_sock *tp, u32 *seq)
 	int err = 0;
 
 	err = bpf_core_read(&rcv_nxt, sizeof(rcv_nxt), &tp->rcv_nxt);
-	if (err) {
-		bpf_printk("failed reading tcp_sock->rcv_nxt, err=%d", err);
+	if (err)
 		return err;
-	}
 
 	if (BPF_CORE_READ(tp, out_of_order_queue.rb_node) == NULL) {
 		/* No ooo-segments currently in ooo-queue
@@ -343,12 +337,8 @@ static int current_max_possible_ooo_seq(struct tcp_sock *tp, u32 *seq)
 		 * skb in the ooo-queue.
 		 */
 		err = BPF_CORE_READ_INTO(&cb, tp, ooo_last_skb, cb);
-		if (err) {
-			bpf_printk(
-				"failed to read tcp_sock->ooo_last_skb->cb, err=%d",
-				err);
+		if (err)
 			return err;
-		}
 
 		/* Sanity check - ooo_last_skb->cb.end_seq within the receive window? */
 		err = get_current_rcv_wnd_end(tp, rcv_nxt, &cur_rcv_window);
@@ -377,10 +367,8 @@ static bool tcp_read_in_ooo_range(struct tcp_sock *tp,
 		return false;
 
 	err = bpf_core_read(&read_seq, sizeof(read_seq), &tp->copied_seq);
-	if (err) {
-		bpf_printk("failed to read tcp_sock->copied_seq, err=%d", err);
+	if (err)
 		return true; /* Assume we may be in ooo-range */
-	}
 
 	if (u32_lt(ooo_range->ooo_seq_end, read_seq)) {
 		ooo_range->active = false;
@@ -398,22 +386,16 @@ static bool tcp_read_maybe_holblocked(struct sock *sk)
 	int err;
 
 	err = bpf_core_read(&n_ooopkts, sizeof(n_ooopkts), &tp->rcv_ooopack);
-	if (err) {
-		bpf_printk("failed to read tcp_sock->rcv_ooopack, err=%d\n",
-			   err);
+	if (err)
 		return true; /* Assume we may be in ooo-range */
-	}
 
 	if (n_ooopkts == 0)
 		return false;
 
 	ooo_range = bpf_sk_storage_get(&netstack_tcp_ooo_range, sk, NULL,
 				       BPF_SK_STORAGE_GET_F_CREATE);
-	if (!ooo_range) {
-		bpf_printk(
-			"failed getting ooo-range socket storage for tcp socket");
+	if (!ooo_range)
 		return true; /* Assume we may be in ooo-range */
-	}
 
 	/* Increase in ooo-packets since last - figure out next safe seq */
 	if (n_ooopkts > ooo_range->prev_n_ooopkts) {
