@@ -948,21 +948,40 @@ static void print_stars(unsigned int val, unsigned int val_max, int width)
 		printf("+");
 }
 
+static unsigned long long log2_bin_edge(size_t bin, void *ctx)
+{
+	return bin < 1 ? 0 : 1ULL << bin;
+}
+
+struct linear_hist_config {
+	unsigned int base;
+	unsigned int step;
+};
+
+static unsigned long long linear_bin_edge(size_t bin, void *ctx)
+{
+	struct linear_hist_config *cfg = ctx;
+
+	return cfg->base + bin * cfg->step;
+}
+
 static void format_integer_default(char *buf, size_t size,
 				   unsigned long long val)
 {
 	snprintf(buf, size, "%llu", val);
 }
 
-void print_log2_hist_opt(unsigned int *vals, int vals_size,
-			 const char *val_type, bool le,
-			 integer_formatter formatter)
+void print_hist(unsigned int *vals, int vals_size, const char *val_type,
+		bin_edge_function left_bin_edge, void *ctx,
+		integer_formatter formatter, bool skip_empty_bins)
 {
-	int stars_max = 40, idx_min = -1, idx_max = -1;
-	char low_str[24], high_str[24];
+	int width, stars_max, idx_min = -1, idx_max = -1, i;
+	char low_str[32], high_str[32];
 	unsigned int val, val_max = 0;
 	unsigned long long low, high;
-	int stars, width, i;
+
+	left_bin_edge = left_bin_edge ?: log2_bin_edge;
+	formatter = formatter ?: format_integer_default;
 
 	for (i = 0; i < vals_size; i++) {
 		val = vals[i];
@@ -978,98 +997,62 @@ void print_log2_hist_opt(unsigned int *vals, int vals_size,
 	if (idx_max < 0)
 		return;
 
-	printf("%*s%-*s : count    distribution\n", idx_max <= 32 ? 5 : 15, "",
-	       idx_max <= 32 ? 19 : 29, val_type);
+	/* figure out required width for bin labels */
+	width = 10;
+	for (i = idx_min; i <= idx_max; i++) {
+		low = left_bin_edge(i, ctx);
+		high = left_bin_edge(i + 1, ctx) - 1;
+		formatter(low_str, sizeof(low_str), low);
+		formatter(high_str, sizeof(high_str), high);
 
-	if (idx_max <= 32)
-		stars = stars_max;
-	else
-		stars = stars_max / 2;
+		if (strlen(low_str) > width ||
+		    strlen(i < vals_size - 1 ? high_str : "INF") > width) {
+			width = 20;
+			break;
+		}
+	}
+	stars_max = 60 - 2 * width;
 
-	formatter = formatter ?: format_integer_default;
+	printf("%*s%-*s : count    distribution\n", width > 5 ? width - 5 : 0,
+	       "", width + 9, val_type);
 
 	for (i = idx_min; i <= idx_max; i++) {
-		if (le) {
-			/*
-			 * le (less-than-or-equal) bins format used by e.g.
-			 * Prometheus/ebpf_exporter.
-			 * Bin index is obtained from ceil(log2(val)), which
-			 * gives right-closed bins of the format
-			 * (2^(i - 1), 2^i]
-			 */
-			low = i < 1 ? 0 : (1ULL << (i - 1)) + 1;
-			high = 1ULL << i;
-		} else {
-			/*
-			 * Regular log2 bin format.
-			 * Bin index is obtained from floor(log2(val)), which
-			 * gives left-closed bins of the format [2^i, 2^(i+1))
-			 */
-			low = (1ULL << (i + 1)) >> 1;
-			high = (1ULL << (i + 1)) - 1;
+		val = vals[i];
+		if (!val && skip_empty_bins)
+			continue;
 
-			if (low == high)
-				low -= 1;
-		}
-
-		width = idx_max <= 32 ? 10 : 20;
+		low = left_bin_edge(i, ctx);
+		high = left_bin_edge(i + 1, ctx) - 1;
 		formatter(low_str, width + 1, low);
 		formatter(high_str, width + 1, high);
-		val = vals[i];
-		printf("%*s -> %-*s : %-8d |", width, low_str, width,
-		       i < vals_size - 1 ? high_str : "INF", val);
-		print_stars(val, val_max, stars);
+
+		if (i >= vals_size - 1 || high > low)
+			printf("%*s -> %-*s : %-8d |", width, low_str, width,
+			       i < vals_size - 1 ? high_str : "INF", val);
+		else
+			printf("%*s    %-*s : %-8d |", width, low_str, width,
+			       "", val);
+
+		print_stars(val, val_max, stars_max);
 		printf("|\n");
 	}
 }
 
 void print_log2_hist(unsigned int *vals, int vals_size, const char *val_type)
 {
-	print_log2_hist_opt(vals, vals_size, val_type, false, NULL);
+	print_hist(vals, vals_size, val_type, log2_bin_edge, NULL, NULL, false);
 }
 
 void print_linear_hist(unsigned int *vals, int vals_size, unsigned int base,
 		       unsigned int step, const char *val_type)
 {
-	int i, stars_max = 40, idx_min = -1, idx_max = -1;
-	unsigned int val, val_max = 0;
-	unsigned int low, high;
-	char high_str[32];
+	struct linear_hist_config cfg = {
+		.base = base,
+		.step = step,
+	};
 
-	for (i = 0; i < vals_size; i++) {
-		val = vals[i];
-		if (val > 0) {
-			idx_max = i;
-			if (idx_min < 0)
-				idx_min = i;
-		}
-		if (val > val_max)
-			val_max = val;
-	}
-
-	if (idx_max < 0)
-		return;
-
-	printf("     %-19s : count    distribution\n", val_type);
-	for (i = idx_min; i <= idx_max; i++) {
-		val = vals[i];
-		if (!val)
-			continue;
-
-		low = base + i * step;
-		high = low + step - 1;
-
-		if (i >= vals_size - 1 || high > low) {
-			snprintf(high_str, sizeof(high_str), "%d", high);
-			printf("%10d -> %-10s : %-8d |", low,
-			       i < vals_size - 1 ? high_str : "INF", val);
-		} else {
-			printf("%10d               : %-8d |", low, val);
-		}
-
-		print_stars(val, val_max, stars_max);
-		printf("|\n");
-	}
+	print_hist(vals, vals_size, val_type, linear_bin_edge, &cfg, NULL,
+		   true);
 }
 
 unsigned long long get_ktime_ns(void)
