@@ -266,8 +266,10 @@ static void hook_to_progs(struct hook_prog_collection *progs,
 		break;
 	case NETSTACKLAT_HOOK_UDP_SOCK_ENQUEUED:
 		progs->progs[0] =
-			obj->progs.netstacklat_udp_enqueue_schedule_skb;
-		progs->nprogs = 1;
+			obj->progs.netstacklat_udp_enqueue_schedule_skb_pre;
+		progs->progs[1] =
+			obj->progs.netstacklat_udp_enqueue_schedule_skb_post;
+		progs->nprogs = 2;
 		break;
 	case NETSTACKLAT_HOOK_TCP_SOCK_READ:
 		progs->progs[0] = obj->progs.netstacklat_tcp_recv_timestamp;

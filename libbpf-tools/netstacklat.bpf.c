@@ -36,6 +36,12 @@ struct tcp_sock_ooo_range {
 	bool active;
 };
 
+struct stashed_timestamp {
+	void *ctx;
+	ktime_t tstamp;
+	struct hist_key key;
+};
+
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_HASH);
 	__uint(max_entries, HIST_NBUCKETS * NETSTACKLAT_N_HOOKS * 64);
@@ -70,6 +76,13 @@ struct {
 	__type(key, int);
 	__type(value, struct tcp_sock_ooo_range);
 } netstack_tcp_ooo_range SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct stashed_timestamp);
+} netstack_stash SEC(".maps");
 
 /*
  * Is a < b considering u32 wrap around?
@@ -199,14 +212,51 @@ static bool filter_network(struct sk_buff *skb, struct sock *sk)
 	return filter_network_ns(skb, sk);
 }
 
+static void stash_timestamp(void *ctx, ktime_t tstamp,
+			    const struct hist_key *key)
+{
+	struct stashed_timestamp *stash_entry;
+	u32 stash_key = 0;
+
+	stash_entry = bpf_map_lookup_elem(&netstack_stash, &stash_key);
+	if (!stash_entry)
+		/* Should never happen */
+		return;
+
+	stash_entry->ctx = ctx;
+	stash_entry->tstamp = tstamp;
+	stash_entry->key = *key;
+}
+
+static void clear_stashed_timestamp(void *ctx, bool record_entry)
+{
+	struct stashed_timestamp *stashed_entry;
+	u32 stash_key = 0;
+
+	stashed_entry = bpf_map_lookup_elem(&netstack_stash, &stash_key);
+	if (!stashed_entry)
+		/* Should never happen */
+		return;
+
+	/* Check that the stash is "popped" for the same ctx it was added */
+	if (!stashed_entry->ctx || stashed_entry->ctx != ctx)
+		goto exit;
+
+	if (record_entry)
+		record_latency_since(stashed_entry->tstamp,
+				     &stashed_entry->key);
+exit:
+	stashed_entry->ctx = NULL;
+}
+
 static void record_skb_latency(struct sk_buff *skb, struct sock *sk,
-			       enum netstacklat_hook hook)
+			       enum netstacklat_hook hook, bool stash)
 {
 	struct hist_key key = { .hook = hook };
 
-        if (skb_non_realtime_tstamp(skb))
-                /* skb->tstamp is preserved delivery tstamp, not rcv tstamp */
-                return;
+	if (skb_non_realtime_tstamp(skb))
+		/* skb->tstamp is preserved delivery tstamp, not rcv tstamp */
+		return;
 
 	if (!filter_network(skb, sk))
 		return;
@@ -214,7 +264,10 @@ static void record_skb_latency(struct sk_buff *skb, struct sock *sk,
 	if (user_config.groupby_ifindex)
 		key.ifindex = skb->skb_iif;
 
-	record_latency_since(skb->tstamp, &key);
+	if (stash)
+		stash_timestamp(skb, skb->tstamp, &key);
+	else
+		record_latency_since(skb->tstamp, &key);
 }
 
 static bool filter_pid(u32 pid)
@@ -441,7 +494,7 @@ SEC("fentry/ip_rcv_core")
 int BPF_PROG(netstacklat_ip_rcv_core, struct sk_buff *skb, void *block,
 	     void *tp, void *res, bool compat_mode)
 {
-	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_IP_RCV);
+	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_IP_RCV, false);
 	return 0;
 }
 
@@ -449,51 +502,58 @@ SEC("fentry/ip6_rcv_core")
 int BPF_PROG(netstacklat_ip6_rcv_core, struct sk_buff *skb, void *block,
 	     void *tp, void *res, bool compat_mode)
 {
-	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_IP_RCV);
+	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_IP_RCV, false);
 	return 0;
 }
 
 SEC("fentry/tcp_v4_rcv")
 int BPF_PROG(netstacklat_tcp_v4_rcv, struct sk_buff *skb)
 {
-	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_TCP_START);
+	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_TCP_START, false);
 	return 0;
 }
 
 SEC("fentry/tcp_v6_rcv")
 int BPF_PROG(netstacklat_tcp_v6_rcv, struct sk_buff *skb)
 {
-	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_TCP_START);
+	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_TCP_START, false);
 	return 0;
 }
 
 SEC("fentry/udp_rcv")
 int BPF_PROG(netstacklat_udp_rcv, struct sk_buff *skb)
 {
-	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_UDP_START);
+	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_UDP_START, false);
 	return 0;
 }
 
 SEC("fentry/udpv6_rcv")
 int BPF_PROG(netstacklat_udpv6_rcv, struct sk_buff *skb)
 {
-	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_UDP_START);
+	record_skb_latency(skb, NULL, NETSTACKLAT_HOOK_UDP_START, false);
 	return 0;
 }
 
 SEC("fexit/tcp_queue_rcv")
 int BPF_PROG(netstacklat_tcp_queue_rcv, struct sock *sk, struct sk_buff *skb)
 {
-	record_skb_latency(skb, sk, NETSTACKLAT_HOOK_TCP_SOCK_ENQUEUED);
+	record_skb_latency(skb, sk, NETSTACKLAT_HOOK_TCP_SOCK_ENQUEUED, false);
+	return 0;
+}
+
+SEC("fentry/__udp_enqueue_schedule_skb")
+int BPF_PROG(netstacklat_udp_enqueue_schedule_skb_pre, struct sock *sk,
+	     struct sk_buff *skb)
+{
+	record_skb_latency(skb, sk, NETSTACKLAT_HOOK_UDP_SOCK_ENQUEUED, true);
 	return 0;
 }
 
 SEC("fexit/__udp_enqueue_schedule_skb")
-int BPF_PROG(netstacklat_udp_enqueue_schedule_skb, struct sock *sk,
+int BPF_PROG(netstacklat_udp_enqueue_schedule_skb_post, struct sock *sk,
 	     struct sk_buff *skb, int retval)
 {
-	if (retval == 0)
-		record_skb_latency(skb, sk, NETSTACKLAT_HOOK_UDP_SOCK_ENQUEUED);
+	clear_stashed_timestamp(skb, retval == 0);
 	return 0;
 }
 
