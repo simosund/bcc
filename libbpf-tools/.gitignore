@@ -41,6 +41,7 @@
 /memleak
 /mdflush
 /mountsnoop
+/netstacklat
 /nfsdist
 /nfsslower
 /numamove
@@ -55,6 +56,7 @@
 /sigsnoop
 /slabratetop
 /softirqs
+/softirqslower
 /solisten
 /statsnoop
 /syncsnoop
